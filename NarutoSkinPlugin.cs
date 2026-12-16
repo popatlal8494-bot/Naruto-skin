@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using BepInEx;
 using BepInEx.Configuration;
@@ -9,61 +8,86 @@ using UnityEngine;
 
 namespace NarutoSkin
 {
-    // Hornet skin -> Naruto skin (pixel), attack effect, audio swap.
-    // Game-specific classes (tk2d etc.) are reached ONLY via reflection, so nothing is guessed at compile time.
-    // STATUS: not compiled / not tested. Run DumpMode first and read the dump file.
-    [BepInPlugin("community.narutoskin", "Naruto Skin", "0.1.0")]
+    // v0.3: Overlay mode. Hornet ke renderers chhupte hain, unki jagah Naruto ke frames chalte hain.
+    // Game ki classes ko sirf reflection se chhua jata hai. NOT TESTED in-game.
+    [BepInPlugin("community.narutoskin", "Naruto Skin", "0.3.0")]
     public sealed class NarutoSkinPlugin : BaseUnityPlugin
     {
-        ConfigEntry<bool> dumpMode, swapTextures, swapSprites, swapAudio, attackFx;
-        ConfigEntry<string> playerName, attackClipKeywords;
-        ConfigEntry<float> pixelsPerUnit, fxScale, fxFps;
+        ConfigEntry<bool> dumpMode, overlayOn, swapTextures, swapAudio, attackFx;
+        ConfigEntry<string> playerName, attackClipKeywords, keepNames;
+        ConfigEntry<float> heroHeight, footOffsetY, animFps, attackTime, fxScale, fxFps;
 
-        string root, texDir, spriteDir, audioDir, fxDir;
-        GameObject player;
-        float nextScan, nextAudioScan;
-        bool dumped;
+        string root, overlayDir, texDir, audioDir, fxDir;
+        GameObject player, overlayGo;
+        SpriteRenderer overlaySr;
+        float nextFind, nextHide, nextAudioScan, attackUntil, attackStart;
+        bool dumped, framesLoaded, sortCopied, faceRight = true;
+        Vector3 lastPos, smoothV;
         string lastClip = "";
+        Dictionary<string, List<Sprite>> frames = new Dictionary<string, List<Sprite>>();
         readonly Dictionary<string, Texture2D> texCache = new Dictionary<string, Texture2D>();
-        readonly Dictionary<string, Sprite> spriteCache = new Dictionary<string, Sprite>();
         readonly Dictionary<string, AudioClip> audioCache = new Dictionary<string, AudioClip>();
         readonly HashSet<int> swappedMats = new HashSet<int>();
         List<Sprite> fxFrames;
 
         void Awake()
         {
-            dumpMode = Config.Bind("Debug", "DumpMode", true, "Player/animation/texture/audio names ko dump file me likhta hai.");
-            playerName = Config.Bind("Player", "ObjectName", "Hero_Hornet", "Player GameObject ka naam (dump se confirm karo).");
-            swapTextures = Config.Bind("Skin", "SwapAtlasTextures", true, "Assets/Textures/<textureName>.png se atlas texture badlo (original atlas ke same size/layout me).");
-            swapSprites = Config.Bind("Skin", "SwapSpriteRenderers", true, "Assets/Sprites/<spriteName>.png se SpriteRenderer ke sprites badlo.");
-            pixelsPerUnit = Config.Bind("Skin", "PixelsPerUnit", 64f, "Naye sprite ka PPU.");
-            attackFx = Config.Bind("Attack", "Enabled", true, "Attack par Naruto-style effect + frames chalao.");
-            attackClipKeywords = Config.Bind("Attack", "ClipKeywords", "slash,attack", "Comma-separated; animation clip name me ye shabd ho to attack maana jaye.");
-            fxScale = Config.Bind("Attack", "FxScale", 1f, "Effect size.");
-            fxFps = Config.Bind("Attack", "FxFps", 18f, "Effect frames per second.");
-            swapAudio = Config.Bind("Audio", "Enabled", true, "Assets/Audio/<originalClipName>.wav se audio badlo.");
+            dumpMode = Config.Bind("Debug", "DumpMode", true, "Player/clip/audio names ko NarutoSkin_dump.txt me likhta hai.");
+            playerName = Config.Bind("Player", "ObjectName", "Hero_Hornet", "Player GameObject ka naam.");
+            overlayOn = Config.Bind("Overlay", "Enabled", true, "Hornet ki jagah Naruto frames dikhao.");
+            heroHeight = Config.Bind("Overlay", "HeightUnits", 2.0f, "Naruto ki unchai (world units). Chhota/bada karna ho to badlo.");
+            footOffsetY = Config.Bind("Overlay", "FootOffsetY", -0.85f, "Player center se pair tak ka offset. Naruto hawa me/zameen me dhansa dikhe to badlo.");
+            animFps = Config.Bind("Overlay", "AnimFps", 10f, "Walk/run animation speed.");
+            keepNames = Config.Bind("Overlay", "KeepVisibleNames", "slash,effect,dust,particle,shadow,glow,light,flash,sound", "Jin objects ke naam me ye shabd ho, unhe chhupana nahi.");
+            attackClipKeywords = Config.Bind("Attack", "ClipKeywords", "slash,attack", "Animation clip naam me ye ho to attack pose chalao.");
+            attackTime = Config.Bind("Attack", "PoseSeconds", 0.3f, "Attack pose kitni der dikhe.");
+            attackFx = Config.Bind("Attack", "ExtraFxEnabled", false, "AttackFx frames bhi chalao (Overlay ON ho to zarurat nahi).");
+            fxScale = Config.Bind("Attack", "FxScale", 1f, "Extra effect size.");
+            fxFps = Config.Bind("Attack", "FxFps", 18f, "Extra effect fps.");
+            swapTextures = Config.Bind("Skin", "SwapAtlasTextures", true, "Assets/Textures/<texture>.png se atlas badlo (optional).");
+            swapAudio = Config.Bind("Audio", "Enabled", true, "Assets/Audio/<clip naam>.wav se awaaz badlo.");
 
-            root = Path.Combine(Path.GetDirectoryName(Info.Location), "Assets");
+            root = FindAssetsRoot();
+            overlayDir = Path.Combine(root, "Overlay");
             texDir = Path.Combine(root, "Textures");
-            spriteDir = Path.Combine(root, "Sprites");
             audioDir = Path.Combine(root, "Audio");
             fxDir = Path.Combine(root, "AttackFx");
-            Logger.LogInfo("NarutoSkin loaded. root=" + root);
+            Logger.LogInfo("NarutoSkin v0.3 loaded. Assets root=" + root + " exists=" + Directory.Exists(root));
+        }
+
+        string FindAssetsRoot()
+        {
+            var cands = new List<string>();
+            try { var d = Path.GetDirectoryName(Info.Location); if (!string.IsNullOrEmpty(d)) cands.Add(Path.Combine(d, "Assets")); } catch { }
+            cands.Add(Path.Combine(Application.persistentDataPath, "NarutoSkin/Assets"));
+            cands.Add(Path.Combine(Application.persistentDataPath, "Assets"));
+            foreach (var c in cands) if (Directory.Exists(Path.Combine(c, "Overlay"))) return c;
+            return cands[0];
         }
 
         void LateUpdate()
         {
-            if (player == null && Time.unscaledTime >= nextScan)
+            if (player == null)
             {
-                nextScan = Time.unscaledTime + 1f;
-                player = GameObject.Find(playerName.Value);
-                if (player != null) { Logger.LogInfo("Player found: " + player.name); swappedMats.Clear(); }
+                if (overlayGo != null) overlayGo.SetActive(false);
+                if (Time.unscaledTime >= nextFind)
+                {
+                    nextFind = Time.unscaledTime + 2f;
+                    player = GameObject.Find(playerName.Value);
+                    if (player == null)
+                    {
+                        foreach (var mb in FindObjectsOfType<MonoBehaviour>())
+                            if (mb != null && mb.GetType().Name == "HeroController") { player = mb.gameObject; break; }
+                    }
+                    if (player != null) { Logger.LogInfo("Player found: " + player.name); swappedMats.Clear(); lastPos = player.transform.position; sortCopied = false; }
+                }
             }
             if (player != null)
             {
                 if (dumpMode.Value && !dumped) { dumped = true; try { Dump(); } catch (Exception e) { Logger.LogError(e); } }
-                try { SwapSkin(); } catch (Exception e) { Logger.LogError(e); }
-                if (attackFx.Value) { try { WatchAttack(); } catch (Exception e) { Logger.LogError(e); } }
+                if (swapTextures.Value) { try { SwapTextures(); } catch (Exception e) { Logger.LogError(e); } }
+                try { WatchAttack(); } catch (Exception e) { Logger.LogError(e); }
+                if (overlayOn.Value) { try { UpdateOverlay(); } catch (Exception e) { Logger.LogError(e); } }
             }
             if (swapAudio.Value && Time.unscaledTime >= nextAudioScan)
             {
@@ -72,36 +96,117 @@ namespace NarutoSkin
             }
         }
 
-        // ---------- SKIN ----------
-        void SwapSkin()
+        // ---------- OVERLAY ----------
+        void LoadOverlayFrames()
+        {
+            framesLoaded = true;
+            frames = new Dictionary<string, List<Sprite>>();
+            if (!Directory.Exists(overlayDir)) { Logger.LogWarning("Overlay folder nahi mila: " + overlayDir); return; }
+            var files = Directory.GetFiles(overlayDir, "*.png");
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            float ppu = 100f;
+            foreach (var f in files)
+            {
+                if (!Path.GetFileName(f).StartsWith("idle_")) continue;
+                var t0 = LoadTexture(f);
+                if (t0 != null) { ppu = t0.height / Mathf.Max(0.1f, heroHeight.Value); break; }
+            }
+            foreach (var f in files)
+            {
+                var t = LoadTexture(f);
+                if (t == null) continue;
+                string n = Path.GetFileNameWithoutExtension(f);
+                int i = n.LastIndexOf('_');
+                string st = i > 0 ? n.Substring(0, i) : n;
+                List<Sprite> l;
+                if (!frames.TryGetValue(st, out l)) { l = new List<Sprite>(); frames[st] = l; }
+                l.Add(Sprite.Create(t, new Rect(0, 0, t.width, t.height), new Vector2(0.5f, 0f), ppu));
+            }
+            Logger.LogInfo("Overlay states loaded: " + frames.Count);
+        }
+
+        void UpdateOverlay()
+        {
+            if (!framesLoaded) LoadOverlayFrames();
+            if (!frames.ContainsKey("idle")) return;   // frames nahi to Hornet ko haath mat lagao
+            if (overlayGo == null)
+            {
+                overlayGo = new GameObject("NarutoOverlay");
+                DontDestroyOnLoad(overlayGo);
+                overlaySr = overlayGo.AddComponent<SpriteRenderer>();
+                overlaySr.sortingOrder = 100;
+            }
+            overlayGo.SetActive(true);
+
+            if (Time.unscaledTime >= nextHide)
+            {
+                nextHide = Time.unscaledTime + 0.1f;
+                HideHornet();
+            }
+
+            Vector3 pos = player.transform.position;
+            float dt = Mathf.Max(0.0001f, Time.unscaledDeltaTime);
+            Vector3 v = (pos - lastPos) / dt;
+            lastPos = pos;
+            if (v.magnitude > 80f) v = Vector3.zero;
+            smoothV = Vector3.Lerp(smoothV, v, 0.3f);
+            float vx = smoothV.x, vy = smoothV.y;
+            if (Mathf.Abs(vx) > 0.5f) faceRight = vx > 0f;
+
+            string state;
+            if (Time.unscaledTime < attackUntil && frames.ContainsKey("attack")) state = "attack";
+            else if (vy > 1.5f && frames.ContainsKey("rise")) state = "rise";
+            else if (vy < -2.5f && frames.ContainsKey("fall")) state = "fall";
+            else if (Mathf.Abs(vx) > 5f && frames.ContainsKey("run")) state = "run";
+            else if (Mathf.Abs(vx) > 0.5f && frames.ContainsKey("walk")) state = "walk";
+            else state = "idle";
+
+            var list = frames[state];
+            int idx = 0;
+            if (list.Count > 1)
+            {
+                float t = state == "attack" ? Time.unscaledTime - attackStart : Time.unscaledTime;
+                idx = ((int)(t * animFps.Value)) % list.Count;
+            }
+            overlaySr.sprite = list[idx];
+            overlaySr.flipX = !faceRight;   // frames right ki taraf dekhte hain
+            overlayGo.transform.position = pos + new Vector3(0f, footOffsetY.Value, -0.01f);
+        }
+
+        void HideHornet()
+        {
+            string[] keep = keepNames.Value.ToLowerInvariant().Split(',');
+            foreach (var r in player.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null) continue;
+                if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) continue;
+                string n = r.gameObject.name.ToLowerInvariant();
+                bool kept = false;
+                foreach (var k in keep) { var kk = k.Trim(); if (kk.Length > 0 && n.Contains(kk)) { kept = true; break; } }
+                if (kept) continue;
+                if (!sortCopied && r.enabled)
+                {
+                    overlaySr.sortingLayerID = r.sortingLayerID;
+                    overlaySr.sortingOrder = r.sortingOrder + 1;
+                    sortCopied = true;
+                }
+                r.enabled = false;
+            }
+        }
+
+        // ---------- SKIN (optional atlas swap) ----------
+        void SwapTextures()
         {
             foreach (var r in player.GetComponentsInChildren<Renderer>(true))
             {
-                if (swapTextures.Value)
+                foreach (var m in r.sharedMaterials)
                 {
-                    foreach (var m in r.sharedMaterials)
-                    {
-                        if (m == null || m.mainTexture == null) continue;
-                        int id = m.GetInstanceID();
-                        if (swappedMats.Contains(id)) continue;
-                        swappedMats.Add(id);
-                        var t = LoadTexture(Path.Combine(texDir, m.mainTexture.name + ".png"));
-                        if (t != null) { m.mainTexture = t; Logger.LogInfo("Texture swapped: " + m.mainTexture.name); }
-                    }
-                }
-                var sr = r as SpriteRenderer;
-                if (swapSprites.Value && sr != null && sr.sprite != null)
-                {
-                    string n = sr.sprite.name;
-                    Sprite s;
-                    if (!spriteCache.TryGetValue(n, out s))
-                    {
-                        var t = LoadTexture(Path.Combine(spriteDir, n + ".png"));
-                        s = t == null ? null : Sprite.Create(t, new Rect(0, 0, t.width, t.height), new Vector2(0.5f, 0.5f), pixelsPerUnit.Value);
-                        if (s != null) s.name = n;
-                        spriteCache[n] = s;
-                    }
-                    if (s != null && sr.sprite != s) sr.sprite = s;
+                    if (m == null || m.mainTexture == null) continue;
+                    int id = m.GetInstanceID();
+                    if (swappedMats.Contains(id)) continue;
+                    swappedMats.Add(id);
+                    var t = LoadTexture(Path.Combine(texDir, m.mainTexture.name + ".png"));
+                    if (t != null) m.mainTexture = t;
                 }
             }
         }
@@ -116,7 +221,7 @@ namespace NarutoSkin
                 t = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 if (ImageConversion.LoadImage(t, File.ReadAllBytes(path)))
                 {
-                    t.filterMode = FilterMode.Point;   // pixelated look
+                    t.filterMode = FilterMode.Point;   // pixelated
                     t.wrapMode = TextureWrapMode.Clamp;
                     t.name = Path.GetFileNameWithoutExtension(path);
                 }
@@ -137,14 +242,16 @@ namespace NarutoSkin
                 var k = kw.Trim();
                 if (k.Length > 0 && clip.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    StartCoroutine(PlayFx());
-                    PlayAttackSound();
+                    attackStart = Time.unscaledTime;
+                    attackUntil = attackStart + attackTime.Value;
+                    if (attackFx.Value) StartCoroutine(PlayFx());
+                    var c = LoadWav(Path.Combine(audioDir, "naruto_attack.wav"));
+                    if (c != null) AudioSource.PlayClipAtPoint(c, player.transform.position);
                     return;
                 }
             }
         }
 
-        // tk2dSpriteAnimator.CurrentClip.name ya UnityEngine.Animator -- reflection se
         string CurrentClipName()
         {
             foreach (var c in player.GetComponentsInChildren<Component>(true))
@@ -179,15 +286,15 @@ namespace NarutoSkin
                     foreach (var f in files)
                     {
                         var t = LoadTexture(f);
-                        if (t != null) fxFrames.Add(Sprite.Create(t, new Rect(0, 0, t.width, t.height), new Vector2(0.5f, 0.5f), pixelsPerUnit.Value));
+                        if (t != null) fxFrames.Add(Sprite.Create(t, new Rect(0, 0, t.width, t.height), new Vector2(0.5f, 0.5f), 64f));
                     }
                 }
             }
             if (fxFrames.Count == 0) yield break;
             var go = new GameObject("NarutoAttackFx");
             var sr = go.AddComponent<SpriteRenderer>();
-            sr.sortingOrder = 100;
-            float facing = player.transform.lossyScale.x < 0 ? -1f : 1f;
+            sr.sortingOrder = 101;
+            float facing = faceRight ? 1f : -1f;
             go.transform.position = player.transform.position + new Vector3(1.2f * facing, 0.2f, -0.1f);
             go.transform.localScale = new Vector3(fxScale.Value * facing, fxScale.Value, 1f);
             for (int i = 0; i < fxFrames.Count; i++)
@@ -196,12 +303,6 @@ namespace NarutoSkin
                 yield return new WaitForSeconds(1f / Mathf.Max(1f, fxFps.Value));
             }
             Destroy(go);
-        }
-
-        void PlayAttackSound()
-        {
-            var clip = LoadWav(Path.Combine(audioDir, "naruto_attack.wav"));
-            if (clip != null) AudioSource.PlayClipAtPoint(clip, player.transform.position);
         }
 
         // ---------- AUDIO ----------
@@ -232,11 +333,10 @@ namespace NarutoSkin
             return c;
         }
 
-        // PCM 16-bit WAV only
         static AudioClip ParseWav(byte[] b, string name)
         {
             int ch = BitConverter.ToInt16(b, 22), hz = BitConverter.ToInt32(b, 24), bits = BitConverter.ToInt16(b, 34);
-            if (bits != 16) throw new Exception("sirf 16-bit PCM WAV support hai");
+            if (bits != 16) throw new Exception("sirf 16-bit PCM WAV");
             int pos = 12, dataPos = -1, dataLen = 0;
             while (pos + 8 <= b.Length)
             {
@@ -258,7 +358,9 @@ namespace NarutoSkin
         void Dump()
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Player: " + player.name);
+            sb.AppendLine("Assets root: " + root + " (exists=" + Directory.Exists(root) + ")");
+            sb.AppendLine("Overlay states: " + string.Join(",", new List<string>(frames.Keys).ToArray()));
+            sb.AppendLine("Player: " + player.name + " pos=" + player.transform.position);
             foreach (var c in player.GetComponentsInChildren<Component>(true))
                 if (c != null) sb.AppendLine("  component: " + c.gameObject.name + " : " + c.GetType().FullName);
             foreach (var r in player.GetComponentsInChildren<Renderer>(true))
